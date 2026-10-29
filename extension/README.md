@@ -2,7 +2,7 @@
 
 Расширение для Яндекс Браузера (подходит и для Chrome). Следит за вспышками на Солнце и выбросами плазмы к Земле и показывает, когда в Мурманске ориентировочно можно увидеть северное сияние.
 
-Программа написана с помощью Claude — ИИ-ассистента компании Anthropic. Есть и приложение для Android: https://github.com/ncuxodejluk-code/aurora-murmansk-android
+Есть и приложение для Android: https://github.com/ncuxodejluk-code/aurora-murmansk-android
 
 ## Установка
 
