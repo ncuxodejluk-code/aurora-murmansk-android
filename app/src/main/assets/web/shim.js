@@ -46,31 +46,63 @@
       });
     },
     set: function (items) {
-      return new Promise(function (resolve) {
+      return new Promise(function (resolve, reject) {
         var keys = Object.keys(items);
         var changes = {};
+        var saved = [];
+        var error = null;
         keys.forEach(function (k) {
-          var oldValue = read(k);
-          var json = JSON.stringify(items[k] === undefined ? null : items[k]);
-          B.storageSet(k, json);
-          changes[k] = { oldValue: oldValue, newValue: JSON.parse(json) };
+          try {
+            var oldValue = read(k);
+            var json = JSON.stringify(items[k] === undefined ? null : items[k]);
+            if (json === undefined) json = 'null';
+            // storageSet возвращает false, если файл не удалось записать:
+            // в этом случае страница не должна показывать «Сохранено».
+            if (B.storageSet(k, json) === false) throw new Error('не удалось сохранить ' + k);
+            saved.push(k);
+            changes[k] = { oldValue: oldValue, newValue: JSON.parse(json) };
+          } catch (e) {
+            error = error || e;
+          }
         });
-        B.storageChanged(JSON.stringify(keys));
-        fire(changes);
-        resolve();
+        if (saved.length) {
+          try {
+            B.storageChanged(JSON.stringify(saved));
+          } catch (e) {
+            error = error || e;
+          }
+          fire(changes);
+        }
+        if (error) reject(error);
+        else resolve();
       });
     },
     remove: function (keys) {
-      return new Promise(function (resolve) {
+      return new Promise(function (resolve, reject) {
         var list = keyList(keys);
         var changes = {};
+        var removed = [];
+        var error = null;
         list.forEach(function (k) {
-          changes[k] = { oldValue: read(k), newValue: undefined };
-          B.storageRemove(k);
+          try {
+            var oldValue = read(k);
+            if (B.storageRemove(k) === false) throw new Error('не удалось удалить ' + k);
+            removed.push(k);
+            changes[k] = { oldValue: oldValue, newValue: undefined };
+          } catch (e) {
+            error = error || e;
+          }
         });
-        B.storageChanged(JSON.stringify(list));
-        fire(changes);
-        resolve();
+        if (removed.length) {
+          try {
+            B.storageChanged(JSON.stringify(removed));
+          } catch (e) {
+            error = error || e;
+          }
+          fire(changes);
+        }
+        if (error) reject(error);
+        else resolve();
       });
     },
   };

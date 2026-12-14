@@ -34,10 +34,46 @@ export async function loadSettings() {
   return withDefaults(settings);
 }
 
-/** Сохраняет изменения. Место выбирается через placeId и places, settings.location пересчитывается само. */
+let pendingSave = Promise.resolve();
+
+const usesBackground = () =>
+  globalThis.__auroraBackground !== true &&
+  typeof chrome !== 'undefined' &&
+  !!chrome.runtime &&
+  typeof chrome.runtime.sendMessage === 'function' &&
+  typeof chrome.runtime.id === 'string';
+
+/** Запись настроек в этом контексте: вызовы выполняются строго по очереди, чтобы не терять правки. */
+function applySettings(patch) {
+  const run = async () => {
+    const current = await loadSettings();
+    const delta = typeof patch === 'function' ? patch(current) : patch;
+    const next = withDefaults({ ...current, ...(delta || {}) });
+    await chrome.storage.local.set({ settings: next });
+    return next;
+  };
+  const p = pendingSave.then(run, run);
+  pendingSave = p.then(
+    () => null,
+    () => null,
+  );
+  return p;
+}
+
+/**
+ * Сохраняет изменения. Место выбирается через placeId и places, settings.location пересчитывается само.
+ * Принимает объект-патч или функцию(current) → патч.
+ */
 export async function saveSettings(patch) {
-  const current = await loadSettings();
-  const next = withDefaults({ ...current, ...patch });
-  await chrome.storage.local.set({ settings: next });
-  return next;
+  // В расширении пишем через фоновую страницу: она одна, поэтому правки из popup, страницы
+  // настроек и экрана не перетирают друг друга. В Android-приложении и внутри фона — локально.
+  if (typeof patch !== 'function' && usesBackground()) {
+    try {
+      const res = await chrome.runtime.sendMessage({ type: 'saveSettings', patch });
+      if (res?.ok) return res.settings;
+    } catch (e) {
+      // Фоновая страница недоступна — сохраняем сами.
+    }
+  }
+  return applySettings(patch);
 }

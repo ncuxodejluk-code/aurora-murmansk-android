@@ -4,6 +4,33 @@
   <meta charset="utf-8">
   <title>Фоновая проверка</title>
   <script src="shim.js"></script>
+  <script>
+    // Классический обработчик ставится до модуля: если worker.js не загрузится или не
+    // разберётся, Java-сторона всё равно получит workerDone(false), и ровно один раз.
+    (function () {
+      var finished = false;
+      window.__auroraWorkerDone = function (ok, error) {
+        if (finished) return;
+        finished = true;
+        if (!ok) console.error('фоновая проверка', error);
+        try {
+          var B = window.AuroraBridge;
+          if (B && typeof B.workerDone === 'function') B.workerDone(!!ok);
+        } catch (e) {
+          console.error('workerDone', e);
+        }
+      };
+      window.addEventListener(
+        'error',
+        function (e) {
+          var t = e && e.target;
+          if (!t || t.tagName !== 'SCRIPT' || !t.getAttribute || t.getAttribute('type') !== 'module') return;
+          window.__auroraWorkerDone(false, e.error || e.message || 'не удалось загрузить worker.js');
+        },
+        true,
+      );
+    })();
+  </script>
 </head>
 <body>
   <script type="module" src="worker.js"></script>

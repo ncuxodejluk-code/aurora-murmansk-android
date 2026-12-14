@@ -22,15 +22,21 @@ function say(text, error = false) {
 
 $('form').addEventListener('submit', async (e) => {
   e.preventDefault();
-  await saveSettings({
-    intervalMin: Number($('interval').value),
-    useClouds: $('clouds').checked,
-    flareMinClass: $('flare-class').value,
-    notifyFlares: $('n-flares').checked,
-    notifyArrivals: $('n-arrivals').checked,
-    notifyNight: $('n-night').checked,
-    notifyNow: $('n-now').checked,
-  });
+  try {
+    await saveSettings({
+      intervalMin: Number($('interval').value),
+      useClouds: $('clouds').checked,
+      flareMinClass: $('flare-class').value,
+      notifyFlares: $('n-flares').checked,
+      notifyArrivals: $('n-arrivals').checked,
+      notifyNight: $('n-night').checked,
+      notifyNow: $('n-now').checked,
+    });
+  } catch (err) {
+    console.error('настройки', err);
+    say('Не удалось сохранить настройки. Проверьте свободное место и повторите.', true);
+    return;
+  }
   try {
     window.AuroraBridge.reschedule();
   } catch (err) {
@@ -68,9 +74,14 @@ function fillMute(s) {
 $('mute-select').addEventListener('change', async (e) => {
   const v = e.target.value;
   if (v === 'current') return;
-  const s = await saveSettings({ notifyPausedUntil: v === 'on' ? null : untilFor(v) });
-  fillMute(s);
-  say(`Уведомления ${muteStatus(s)}.`);
+  try {
+    const s = await saveSettings({ notifyPausedUntil: v === 'on' ? null : untilFor(v) });
+    fillMute(s);
+    say(`Уведомления ${muteStatus(s)}.`);
+  } catch (err) {
+    console.error('пауза уведомлений', err);
+    say('Не удалось сохранить настройку уведомлений. Повторите.', true);
+  }
 });
 
 loadSettings().then((s) => {

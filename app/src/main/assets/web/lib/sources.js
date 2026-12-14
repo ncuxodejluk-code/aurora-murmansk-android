@@ -92,6 +92,9 @@ export function extractWind(magJson, plasmaJson) {
   const last60 = bzSeries.filter(([tt]) => tt >= t - 60 * 60000).map(([, v]) => v);
   return {
     t,
+    // Времена потоков храним отдельно: mag (Bz/Bt) и plasma (скорость/плотность) обновляются независимо.
+    magAt: mag[0]?.t ?? null,
+    plasmaAt: pla[0]?.t ?? null,
     bz: pick(mag, 'bz_gsm', 15),
     bt: pick(mag, 'bt', 15),
     speed: pick(pla, 'proton_speed', 15),
@@ -104,16 +107,25 @@ export function extractWind(magJson, plasmaJson) {
 export function extractOvation(json, lat, lon) {
   const coords = json?.coordinates;
   if (!Array.isArray(coords)) return null;
-  const grid = new Map();
-  for (const c of coords) grid.set(`${c[0]},${c[1]}`, c[2]);
-  const L = Math.round(((lon % 360) + 360) % 360);
+  // Сетка OVATION — 65 160 точек, а нужна окрестность 7×5. Не строим Map из всех точек:
+  // один проход по массиву и только те ячейки, которые действительно попали в окрестность.
+  const L = ((Math.round(lon) % 360) + 360) % 360;
   const B = Math.round(lat);
-  const at = (l, b) => grid.get(`${((l % 360) + 360) % 360},${b}`);
-  const local = at(L, B) ?? null;
-  let north = local ?? 0;
   const dir = lat >= 0 ? 1 : -1;
-  for (let db = 0; db <= 4; db++) for (let dl = -3; dl <= 3; dl++) {
-    const v = at(L + dl, B + dir * db);
+  const grid = new Array(5 * 7);
+  for (const c of coords) {
+    if (!Array.isArray(c)) continue;
+    const dlat = (c[1] - B) * dir;
+    if (!(dlat >= 0 && dlat <= 4)) continue;
+    let dl = c[0] - L;
+    if (dl > 180) dl -= 360;
+    else if (dl < -180) dl += 360;
+    if (!(dl >= -3 && dl <= 3)) continue;
+    grid[dlat * 7 + dl + 3] = c[2];
+  }
+  const local = finite(grid[3]) ? grid[3] : null;
+  let north = local ?? 0;
+  for (const v of grid) {
     if (finite(v) && v > north) north = v;
   }
   return {
@@ -166,6 +178,17 @@ export function extractDonkiCme(json) {
         link: r.link || null,
       })),
     })),
+  }));
+}
+
+/** IPS-события DONKI. Запрос идёт с location=Earth, но location сохраняем и проверяем ещё раз в модели. */
+export function extractDonkiIps(json) {
+  return (Array.isArray(json) ? json : []).map((e) => ({
+    id: e.activityID,
+    location: e.location || '',
+    start: parseTime(e.eventTime) ?? parseTime(String(e.activityID || '').slice(0, 19)),
+    linked: (e.linkedEvents || []).map((x) => x.activityID),
+    link: e.link || null,
   }));
 }
 
@@ -276,6 +299,14 @@ export const SOURCES = [
     parse: (j) => extractDonkiCme(j),
   },
   {
+    key: 'ips',
+    group: 'nasa',
+    label: 'ударные волны у Земли (IPS)',
+    // Только Earth: IPS для STEREO A и других аппаратов не означает прилёт выброса к Земле.
+    url: (now) => `${DONKI}/IPS?startDate=${ymd(now - 7 * 86400000)}&endDate=${ymd(now + 86400000)}&location=Earth`,
+    parse: (j) => extractDonkiIps(j),
+  },
+  {
     key: 'clouds',
     group: 'meteo',
     label: 'облачность',
@@ -314,7 +345,10 @@ export async function loadSource(src, now, settings, prev) {
   const url = src.url(now, settings);
   const json = Array.isArray(url) ? await Promise.all(url.map((u) => fetchJson(u))) : await fetchJson(url);
   const data = src.parse(json, settings);
-  if (data == null || (Array.isArray(data) && !data.length && src.key !== 'flares' && src.key !== 'donkiFlr' && src.key !== 'cmes')) {
+  if (
+    data == null ||
+    (Array.isArray(data) && !data.length && src.key !== 'flares' && src.key !== 'donkiFlr' && src.key !== 'cmes' && src.key !== 'ips')
+  ) {
     throw new Error('в ответе нет нужных данных');
   }
   return data;

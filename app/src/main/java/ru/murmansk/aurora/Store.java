@@ -11,6 +11,8 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.StandardCopyOption;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.regex.Pattern;
@@ -43,29 +45,41 @@ final class Store {
         return value;
     }
 
-    static synchronized void set(String key, String json) {
-        if (!valid(key) || json == null) return;
-        cache.put(key, json);
+    static synchronized boolean set(String key, String json) {
+        if (!valid(key) || json == null) return false;
+        // Сначала записываем временный файл, и только после успешной замены
+        // меняем кэш: иначе при ошибке записи страница увидит «сохранено»,
+        // а после перезапуска данные пропадут.
         File tmp = new File(dir, key + ".json.tmp");
         try (FileOutputStream out = new FileOutputStream(tmp)) {
             out.write(json.getBytes(StandardCharsets.UTF_8));
             out.getFD().sync();
         } catch (IOException e) {
             Logs.e(TAG, "запись " + key, e);
-            return;
+            if (tmp.exists() && !tmp.delete()) Logs.w(TAG, "не удалось удалить " + tmp.getName());
+            return false;
         }
         File target = file(key);
-        if (!tmp.renameTo(target)) {
-            if (target.exists() && !target.delete()) Logs.w(TAG, "не удалось заменить " + key);
-            if (!tmp.renameTo(target)) Logs.w(TAG, "не удалось сохранить " + key);
+        try {
+            Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING);
+        } catch (IOException | RuntimeException e) {
+            Logs.e(TAG, "сохранение " + key, e);
+            if (tmp.exists() && !tmp.delete()) Logs.w(TAG, "не удалось удалить " + tmp.getName());
+            return false;
         }
+        cache.put(key, json);
+        return true;
     }
 
-    static synchronized void remove(String key) {
-        if (!valid(key)) return;
-        cache.put(key, null);
+    static synchronized boolean remove(String key) {
+        if (!valid(key)) return false;
         File f = file(key);
-        if (f.exists() && !f.delete()) Logs.w(TAG, "не удалось удалить " + key);
+        if (f.exists() && !f.delete()) {
+            Logs.w(TAG, "не удалось удалить " + key);
+            return false;
+        }
+        cache.put(key, null);
+        return true;
     }
 
     static synchronized String keysJson() {

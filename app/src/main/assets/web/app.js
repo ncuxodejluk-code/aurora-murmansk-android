@@ -3,7 +3,8 @@ import { HOUR, arrivalSpan } from './lib/model.js';
 import { GROUPS } from './lib/sources.js';
 import { withDefaults, saveSettings } from './lib/settings.js';
 import { isMuted, muteOptions, untilFor } from './lib/mute.js';
-import { refresh, recompute, settingsKey } from './refresh.js';
+import { refresh, recompute } from './refresh.js';
+import { settingsKey, liveStale } from './lib/policy.js';
 import { renderPlaceSelect, bindPlaceSelect, refitPlaceSelect } from './lib/place-select.js';
 
 const B = window.AuroraBridge;
@@ -61,11 +62,13 @@ async function init() {
   // Настоящей может быть только отметка фоновой проверки.
   if (current.busy && current.busy.reason !== 'alarm') {
     current.busy = null;
-    await chrome.storage.local.set({ busy: null });
+    try { await chrome.storage.local.set({ busy: null }); }
+    catch (err) { console.error('сброс busy', err); }
   }
   render();
   document.fonts?.ready.then(() => refitPlaceSelect($('place'), withDefaults(current.settings)));
   autoRefresh();
+  startTimer();
 
   // Приложение вернулось на экран: перерисовать время и подтянуть свежие данные.
   window.__auroraResume = async () => {
@@ -73,24 +76,63 @@ async function init() {
     Object.assign(current, await chrome.storage.local.get(['state', 'sources', 'busy', 'settings']));
     render();
     autoRefresh();
+    if (visible()) startTimer();
   };
   window.addEventListener('pageshow', (e) => {
     if (e.persisted) window.__auroraResume();
+  });
+  // Экран ушёл в фон (приложение свернули) — таймер останавливаем, чтобы не тратить батарею и сеть.
+  document.addEventListener('visibilitychange', () => {
+    if (visible()) {
+      renderTop();
+      lastAuto = Date.now();
+      autoRefresh();
+      startTimer();
+    } else stopTimer();
   });
 
   chrome.storage.onChanged.addListener((changes, area) => {
     if (area !== 'local') return;
     let dirty = false;
+    let data = false;
     for (const k of ['state', 'sources', 'busy', 'settings']) {
       if (changes[k]) {
         current[k] = changes[k].newValue ?? null;
         dirty = true;
+        if (k !== 'busy') data = true;
       }
     }
-    if (dirty) render();
+    // Смена только busy (начало/конец загрузки) — это верхняя строка, а не весь экран.
+    if (data) render();
+    else if (dirty) renderTop();
     if (changes.settings) onSettingsChanged(changes.settings.oldValue, changes.settings.newValue);
   });
-  setInterval(renderTop, 30000);
+}
+
+// ───────────── Таймер, пока экран виден ─────────────
+
+let tick = null;
+let lastAuto = 0;
+
+const visible = () => typeof document.visibilityState !== 'string' || document.visibilityState !== 'hidden';
+
+function startTimer() {
+  if (tick) return;
+  tick = setInterval(() => {
+    if (!visible()) return;
+    renderTop();
+    // Живые данные обновляем, только пока экран открыт, и не чаще раза в минуту.
+    if (Date.now() - lastAuto >= 60000) {
+      lastAuto = Date.now();
+      autoRefresh();
+    }
+  }, 30000);
+}
+
+function stopTimer() {
+  if (!tick) return;
+  clearInterval(tick);
+  tick = null;
 }
 
 const isBusy = () => manualBusy || (current.busy && Date.now() - current.busy.since < 120000);
@@ -117,10 +159,10 @@ async function autoRefresh() {
     return requestRefresh('open', { again: true });
   }
   if (st.location?.name !== settings.location.name) await recompute();
-  const { extracts } = await chrome.storage.local.get('extracts');
-  const liveAge = Date.now() - (extracts?.wind?.at || 0);
-  const age = Date.now() - st.computedAt;
-  if (liveAge > 10 * 60000 || age > (settings.intervalMin + 5) * 60000) requestRefresh('open');
+  const { extracts, sources } = await chrome.storage.local.get(['extracts', 'sources']);
+  const now = Date.now();
+  const age = now - st.computedAt;
+  if (liveStale(extracts, sources, now) || age > (settings.intervalMin + 5) * 60000) requestRefresh('open');
 }
 
 async function requestRefresh(reason, { again = false } = {}) {
@@ -134,7 +176,10 @@ async function requestRefresh(reason, { again = false } = {}) {
     manualError = e?.message || String(e);
   } finally {
     manualBusy = false;
-    render();
+    // Данные придут через storage.onChanged (полный render); здесь достаточно верхней строки,
+    // полный render нужен только чтобы показать ошибку.
+    if (manualError) render();
+    else renderTop();
   }
 }
 
@@ -184,10 +229,14 @@ function renderMute() {
 async function onMuteChange(e) {
   const v = e.target.value;
   if (v === 'current') return;
-  await saveSettings({ notifyPausedUntil: v === 'on' ? null : untilFor(v) });
-  current.settings = (await chrome.storage.local.get('settings')).settings;
-  muteSig = '';
-  render();
+  try {
+    await saveSettings({ notifyPausedUntil: v === 'on' ? null : untilFor(v) });
+    current.settings = (await chrome.storage.local.get('settings')).settings;
+    muteSig = '';
+    render();
+  } catch (err) {
+    console.error('пауза уведомлений', err);
+  }
 }
 
 function renderTop() {
@@ -397,6 +446,7 @@ function renderChart(st) {
   for (const a of st.arrivals || []) {
     if (!a.arrival || a.arrivedAt || a.kind === 'miss') continue;
     const span = arrivalSpan(a);
+    if (!span) continue;
     const x1 = Math.max(0, xAt(span.start));
     const x2 = Math.min(W, xAt(span.end));
     if (x2 - x1 < 2) continue;
@@ -513,7 +563,9 @@ function renderNow(st) {
   let status;
   if (n.dark > 0) {
     status = `Темно: Солнце на ${F.num(-n.alt, 0)}° под горизонтом.`;
-    if (st.dataOk || n.kp != null) status += ` Шанс прямо сейчас ${n.level.label}.`;
+    // chanceKnown нет в старом сохранённом state — тогда ориентируемся на level.
+    if (n.chanceKnown !== false && n.level) status += ` Шанс прямо сейчас ${n.level.label}.`;
+    else status += ' Свежих данных о Kp нет — шанс не рассчитан.';
   }
   else {
     const next = (st.nights || []).find((x) => x.start > now);
@@ -561,12 +613,15 @@ const STATUS_TEXT = {
 
 function eventStatus(e, now) {
   const p = e.prediction;
+  const span = arrivalSpan(p);
   if (p?.arrivedAt) {
-    const span = arrivalSpan(p);
-    const tail = span.end > now ? ` Влияние может продолжаться до ${F.dayTime(r5(span.end))}.` : '';
+    const tail = span && span.end > now ? ` Влияние может продолжаться до ${F.dayTime(r5(span.end))}.` : '';
     return { cls: 'st-arrived', text: `Выброс дошёл до Земли ${F.dayTime(p.arrivedAt)}.${tail}` };
   }
   if (p?.arrival && p.kind !== 'miss') {
+    if (span && now > span.end) {
+      return { cls: 'st-arrived', text: `Прилёт выброса ожидался ${F.dayTime(round(p.arrival, 15))}. Влияние уже закончилось.` };
+    }
     const when = `${F.dayTime(round(p.arrival, 15))} (±${p.errH}\u00a0ч)`;
     const kp = p.kpRange ? `, ожидается Kp\u00a0${p.kpRange[0]}\u2060–\u2060${p.kpRange[1]}` : '';
     const lead = p.kind === 'hit' ? 'Выброс идёт к Земле.' : p.kind === 'glancing' ? 'Выброс заденет Землю краем.' : 'Выброс слегка коснётся Земли.';
@@ -600,18 +655,30 @@ function watchNode(e, now) {
   );
 }
 
+/** Внешняя ссылка из данных DONKI: только http(s), чтобы в href не попал javascript:. */
+function safeHref(url) {
+  if (typeof url !== 'string' || !url.trim()) return null;
+  try {
+    const u = new URL(url.trim(), location.href);
+    return u.protocol === 'https:' || u.protocol === 'http:' ? u.href : null;
+  } catch (e) {
+    return null;
+  }
+}
+
 function methodNote(e) {
   const p = e.prediction;
   let text = null;
   if (p?.method === 'enlil') text = 'Прогноз модели WSA-ENLIL, NASA';
   else if (p?.method === 'dbm') text = `Оценка по скорости выброса ${Math.round(p.speed)} км/с`;
   else if (e.type === 'flare' && !e.link) text = 'Данные GOES, NOAA';
-  if (!text && !e.link) return null;
+  const href = safeHref(e.link);
+  if (!text && !href) return null;
   return h(
     'p',
     { class: 'event-source' },
     text ? `${text}. ` : '',
-    e.link ? h('a', { href: e.link, target: '_blank', rel: 'noopener' }, 'Запись в каталоге DONKI') : null,
+    href ? h('a', { href, target: '_blank', rel: 'noopener' }, 'Запись в каталоге DONKI') : null,
   );
 }
 
@@ -621,7 +688,9 @@ function renderEvents(st) {
   const events = (st.events || [])
     .filter((e) => {
       const p = e.prediction;
-      if (p?.arrivedAt) return arrivalSpan(p).end > now - 6 * HOUR;
+      const span = arrivalSpan(p);
+      if (p?.arrivedAt) return !!span && span.end > now - 6 * HOUR;
+      if (p?.arrival && p.kind !== 'miss') return !!span && span.end > now - 6 * HOUR;
       if (['hit', 'glancing', 'minor', 'pending', 'unknown'].includes(e.status)) return true;
       return now - (e.peak ?? e.start) < 48 * HOUR;
     })

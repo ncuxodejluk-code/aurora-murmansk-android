@@ -8,11 +8,38 @@ on:
 permissions:
   contents: write
 
+# Повторный запуск или новый пуш не должны одновременно публиковать релизы.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
+      - name: Проверка одинаковых копий lib и fonts.css
+        run: |
+          set -eu
+          for f in app/src/main/assets/web/lib/*; do
+            name="$(basename "$f")"
+            if ! diff -q "$f" "extension/lib/$name" >/dev/null; then
+              echo "::error title=Копии lib разошлись::app/src/main/assets/web/lib/$name и extension/lib/$name отличаются"
+              exit 1
+            fi
+          done
+          for f in extension/lib/*; do
+            name="$(basename "$f")"
+            if [ ! -f "app/src/main/assets/web/lib/$name" ]; then
+              echo "::error title=Лишний файл в extension/lib::$name отсутствует в app/src/main/assets/web/lib"
+              exit 1
+            fi
+          done
+          if ! diff -q app/src/main/assets/web/fonts/fonts.css extension/fonts/fonts.css >/dev/null; then
+            echo "::error title=fonts.css разошёлся::app/src/main/assets/web/fonts/fonts.css и extension/fonts/fonts.css отличаются"
+            exit 1
+          fi
 
       - uses: actions/setup-java@v4
         with:
@@ -58,23 +85,32 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: aurora-murmansk
+          overwrite: true
           path: |
             aurora-murmansk.apk
             aurora-murmansk-extension.zip
 
       - name: Публикация в Releases
-        if: steps.signing.outputs.ready == 'true'
+        if: steps.signing.outputs.ready == 'true' && github.ref == 'refs/heads/main'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "build-${{ github.run_number }}" aurora-murmansk.apk aurora-murmansk-extension.zip \
+          set -eu
+          TAG="build-${GITHUB_RUN_NUMBER}"
+          # Повторный запуск того же workflow: старый релиз с тем же тегом заменяем.
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release delete "$TAG" --yes --cleanup-tag
+          fi
+          gh release create "$TAG" \
+            --target "$GITHUB_SHA" \
             --title "Сборка ${{ github.run_number }}" \
             --notes "Android: скачайте aurora-murmansk.apk на телефон и откройте его, чтобы установить или обновить приложение. Браузер: aurora-murmansk-extension.zip — расширение для Яндекс Браузера и Chrome, как установить — в README." \
             --latest
+          gh release upload "$TAG" aurora-murmansk.apk aurora-murmansk-extension.zip --clobber
 
       # Сборки 1–3 подписаны старым ключом и поверх новых не ставятся — убрать их из Releases.
       - name: Убрать сборки со старым ключом
-        if: steps.signing.outputs.ready == 'true'
+        if: steps.signing.outputs.ready == 'true' && github.ref == 'refs/heads/main'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -83,7 +119,7 @@ jobs:
           done
 
       - name: Нет ключа — не опубликовано
-        if: steps.signing.outputs.ready != 'true'
+        if: steps.signing.outputs.ready != 'true' && github.ref == 'refs/heads/main'
         run: |
           echo "::error title=Сборка не опубликована::APK собран без ключа подписи и в Releases не выложен. Добавьте секрет AURORA_SIGNING_PASSWORD и запустите сборку заново."
           exit 1

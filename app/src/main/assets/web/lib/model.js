@@ -42,6 +42,22 @@ export function parseLocation(loc) {
   };
 }
 
+// ───────────── Стабильные ключи уведомлений ─────────────
+
+// NOAA и DONKI могут разойтись по времени пика вспышки примерно на 20 минут,
+// поэтому ключ — класс и получасовая корзина; при проверке смотрим и соседние корзины.
+export const FLARE_DEDUP_MS = 30 * 60000;
+const flareLetter = (cls) => (/^[ABCMX]/i.exec(String(cls || '').trim())?.[0] || '?').toUpperCase();
+export function flareDedupKey(peak, cls) {
+  const bucket = Math.floor((finite(peak) ? peak : 0) / FLARE_DEDUP_MS);
+  return `${flareLetter(cls)}:${bucket}`;
+}
+export function flareDedupCandidates(peak, cls) {
+  const bucket = Math.floor((finite(peak) ? peak : 0) / FLARE_DEDUP_MS);
+  const letter = flareLetter(cls);
+  return [bucket - 1, bucket, bucket + 1].map((b) => `${letter}:${b}`);
+}
+
 // ───────────── Выбросы (CME) ─────────────
 
 const KIND_RANK = { hit: 5, glancing: 4, minor: 3, unknown: 2, miss: 1 };
@@ -82,22 +98,36 @@ function kpFromSpeed(speed, kind) {
   return [kp - 1, kp];
 }
 
-/** Время прибытия ударной волны, если в связях выброса есть зарегистрированная IPS. */
-function arrivedFromLinks(cme) {
-  const ips = (cme.linked || []).filter((id) => /-IPS-/.test(id)).map((id) => parseTime(id.slice(0, 19)));
-  const ok = ips.filter(finite).filter((t) => t > cme.start);
-  return ok.length ? Math.min(...ok) : null;
+/**
+ * Время прилёта ударной волны к Земле по земным IPS-событиям DONKI.
+ * IPS бывают и для STEREO A, Solar Orbiter и др., поэтому учитываем только location === 'Earth'
+ * и сопоставляем события с выбросом по activityID в обе стороны: DONKI CME не всегда ссылается
+ * на IPS, а само IPS обычно ссылается на CME.
+ */
+function arrivedFromIps(cme, ips) {
+  if (!Array.isArray(ips) || !ips.length) return null;
+  const linkedFromCme = cme.linked || [];
+  const times = [];
+  for (const ev of ips) {
+    if (!ev || String(ev.location || '').trim().toLowerCase() !== 'earth') continue;
+    if (!(ev.linked || []).includes(cme.id) && !linkedFromCme.includes(ev.id)) continue;
+    const t = finite(ev.start) ? ev.start : parseTime(String(ev.id || '').slice(0, 19));
+    if (finite(t) && t > cme.start) times.push(t);
+  }
+  return times.length ? Math.min(...times) : null;
 }
 
 /** Прогноз по одному выбросу: последний прогон WSA-ENLIL, иначе — геометрия + модель торможения. */
-export function predictCme(cme) {
-  const arrivedAt = arrivedFromLinks(cme);
+export function predictCme(cme, ips = []) {
+  const arrivedAt = arrivedFromIps(cme, ips);
   const runs = new Map();
   for (const a of cme.analyses || []) for (const r of a.enlil || []) runs.set(r.id, r);
   const latest = [...runs.values()].sort((a, b) => (b.completed || 0) - (a.completed || 0))[0];
 
   if (latest) {
-    if (!latest.arrival) return { kind: 'miss', method: 'enlil', key: `run:${latest.id}`, link: latest.link, arrivedAt };
+    // Без времени прилёта ENLIL не даёт интервала влияния, поэтому arrivedAt здесь не выставляем:
+    // интерфейс не должен падать на eventStatus/renderEvents при arrivedAt без arrival.
+    if (!latest.arrival) return { kind: 'miss', method: 'enlil', key: `run:${latest.id}`, link: latest.link };
     const kps = [latest.kp90, latest.kp135, latest.kp180].filter(finite);
     const kind = latest.glancing ? 'glancing' : latest.minor ? 'minor' : 'hit';
     const typical = kind === 'hit' ? latest.kp135 ?? latest.kp90 : latest.kp90 ?? latest.kp135;
@@ -118,11 +148,11 @@ export function predictCme(cme) {
   const a =
     (cme.analyses || []).find((x) => x.mostAccurate && finite(x.speed) && finite(x.lon)) ||
     (cme.analyses || []).find((x) => finite(x.speed));
-  if (!a) return { kind: 'unknown', method: 'none', key: `cme:${cme.id}`, arrivedAt };
+  if (!a) return { kind: 'unknown', method: 'none', key: `cme:${cme.id}` };
   const kind = earthGeometry(a.lat, a.lon, a.halfAngle);
-  if (kind === 'miss' || kind === 'unknown') return { kind, method: 'geometry', key: `cme:${cme.id}`, arrivedAt };
+  if (kind === 'miss' || kind === 'unknown') return { kind, method: 'geometry', key: `cme:${cme.id}` };
   const arrival = dbmArrival(a.time21_5 ?? cme.start, a.speed);
-  if (!arrival) return { kind: 'miss', method: 'dbm', key: `cme:${cme.id}`, arrivedAt };
+  if (!arrival) return { kind: 'miss', method: 'dbm', key: `cme:${cme.id}` };
   const kpRange = kpFromSpeed(a.speed, kind);
   return {
     kind,
@@ -142,10 +172,14 @@ const betterPrediction = (a, b) => ((KIND_RANK[b?.kind] || 0) > (KIND_RANK[a?.ki
 
 /** Окно, в течение которого выброс может влиять на магнитосферу. */
 export function arrivalSpan(p) {
-  if (!p || !p.arrival) return null;
-  const err = p.errH * HOUR;
-  if (p.arrivedAt) return { start: p.arrivedAt, end: p.arrivedAt + p.durationH * HOUR, center: p.arrivedAt, observed: true };
-  return { start: p.arrival - err, end: p.arrival + p.durationH * HOUR + err / 2, center: p.arrival, observed: false };
+  if (!p) return null;
+  const dur = finite(p.durationH) ? p.durationH : 18;
+  if (finite(p.arrivedAt)) {
+    return { start: p.arrivedAt, end: p.arrivedAt + dur * HOUR, center: p.arrivedAt, observed: true };
+  }
+  if (!finite(p.arrival)) return null;
+  const err = (finite(p.errH) ? p.errH : 12) * HOUR;
+  return { start: p.arrival - err, end: p.arrival + dur * HOUR + err / 2, center: p.arrival, observed: false };
 }
 
 /** Добавка к Kp от ожидаемого (ещё не пришедшего) выброса в момент ms. */
@@ -333,7 +367,7 @@ export function watchWindows(span, loc, timeline, now) {
 
 // ───────────── Вспышки + выбросы → события ─────────────
 
-export function buildEvents({ now, flares = [], donkiFlr = [], cmes = [], minFlux = 1e-5, loc, timeline }) {
+export function buildEvents({ now, flares = [], donkiFlr = [], cmes = [], ips = [], minFlux = 1e-5, loc, timeline }) {
   const cmeById = new Map(cmes.map((c) => [c.id, c]));
   const usedDonki = new Set();
 
@@ -361,7 +395,7 @@ export function buildEvents({ now, flares = [], donkiFlr = [], cmes = [], minFlu
       const c = cmeById.get(id);
       if (!c) continue;
       attachedCmes.add(id);
-      prediction = betterPrediction(prediction, predictCme(c));
+      prediction = betterPrediction(prediction, predictCme(c, ips));
     }
     const ageH = (now - f.peak) / HOUR;
     const loc0 = parseLocation(f.donki?.source);
@@ -373,6 +407,7 @@ export function buildEvents({ now, flares = [], donkiFlr = [], cmes = [], minFlu
     const ev = {
       type: 'flare',
       id: f.donki?.id || `noaa:${f.peak}:${f.cls}`,
+      dedupKey: flareDedupKey(f.peak, f.cls),
       cls: f.cls,
       flux: f.flux,
       peak: f.peak,
@@ -403,7 +438,7 @@ export function buildEvents({ now, flares = [], donkiFlr = [], cmes = [], minFlu
   const cmeEvents = [];
   for (const c of cmes) {
     if (attachedCmes.has(c.id)) continue;
-    const p = predictCme(c);
+    const p = predictCme(c, ips);
     if (!p.arrival || p.kind === 'miss') continue;
     const span = arrivalSpan(p);
     if (span.end < now - 6 * HOUR) continue;
@@ -427,15 +462,19 @@ export function buildEvents({ now, flares = [], donkiFlr = [], cmes = [], minFlu
   }
 
   const events = [...flareEvents, ...cmeEvents].sort((a, b) => (b.peak ?? b.start) - (a.peak ?? a.start));
-  const arrivals = [...arrivalsByKey.values()].map((a) => ({ ...a, cmeIds: [...a.cmeIds] }));
+  const arrivals = [...arrivalsByKey.values()].map((a) => {
+    const cmeIds = [...a.cmeIds].sort();
+    // Ключ уведомления — сам выброс (набор CME), а не ID прогона ENLIL и не порядок ссылок.
+    return { ...a, cmeIds, dedupKey: cmeIds.length ? cmeIds.join(',') : a.key };
+  });
   return { events, arrivals };
 }
 
 /** Все ожидаемые прилёты (для расчёта шкалы нужны до построения событий). */
-export function collectArrivals(cmes) {
+export function collectArrivals(cmes, ips = []) {
   const byKey = new Map();
   for (const c of cmes) {
-    const p = predictCme(c);
+    const p = predictCme(c, ips);
     if (!p.arrival || p.kind === 'miss') continue;
     const prev = byKey.get(p.key);
     byKey.set(p.key, prev ? betterPrediction(prev, p) : p);
@@ -451,35 +490,53 @@ export function nowcast({ now, loc, kpNow, kpForecast, wind, ovation, clouds }) 
   const fresh = (x, maxMin) => x && finite(x.t) && now - x.t <= maxMin * 60000;
 
   const block = kpForecastAt(kpForecast, now);
-  let kp = fresh(kpNow, 90) ? kpNow.kp : block ? block.kp : null;
-  const windOk = fresh(wind, 45);
-  let kpEff = kp ?? 2;
-  if (windOk && finite(wind.bz)) {
-    if (wind.bz <= -10 && (wind.speed ?? 400) >= 400) kpEff = Math.max(kpEff, 5);
-    else if (wind.bz <= -5) kpEff = Math.max(kpEff, 3);
+  const kpMeasured = fresh(kpNow, 90) && finite(kpNow.kp) ? kpNow.kp : null;
+  const kpBlock = block && finite(block.kp) ? block.kp : null;
+  const kp = kpMeasured ?? kpBlock;
+  // Магнитное поле (Bz/Bt) и плазма (скорость/плотность) — разные потоки, и устаревают они
+  // независимо: если mag отстал, его Bz нельзя считать свежим по времени plasma.
+  const freshAt = (t, maxMin) => finite(t) && now - t <= maxMin * 60000;
+  // В старых сохранённых extracts полей magAt/plasmaAt нет — только там берём общее wind.t.
+  const magT = wind?.magAt !== undefined ? wind.magAt : wind?.t;
+  const plasmaT = wind?.plasmaAt !== undefined ? wind.plasmaAt : wind?.t;
+  const magOk = freshAt(magT, 45);
+  const plasmaOk = freshAt(plasmaT, 45);
+  const bz = magOk && finite(wind.bz) ? wind.bz : null;
+  const speed = plasmaOk && finite(wind.speed) ? wind.speed : null;
+  const kpGuess = !finite(kp);
+  let kpEff = finite(kp) ? kp : 2;
+  if (bz != null) {
+    if (bz <= -10 && (speed ?? 400) >= 400) kpEff = Math.max(kpEff, 5);
+    else if (bz <= -5) kpEff = Math.max(kpEff, 3);
   }
-  const ovOk = ovation && finite(ovation.view) && fresh({ t: ovation.forecastTime ?? ovation.t }, 180);
+  const ovOk = !!(ovation && finite(ovation.view) && fresh({ t: ovation.forecastTime ?? ovation.t }, 180));
   const ovP = ovOk ? Math.min(1, ovation.view / 30) : 0;
   const cloud = cloudAt(clouds, now);
+  // Без свежих Kp, ветра и овала числовой шанс не считаем: заглушка Kp=2 — не данные.
+  const chanceKnown = finite(kp) || bz != null || ovOk;
   const base = Math.max(kpVisibility(kpEff - kpShift(loc.lat)) * midnightWeight(now, loc.lon), ovP);
-  const chance = dark * base * cloudFactor(cloud);
+  const chance = chanceKnown ? dark * base * cloudFactor(cloud) : null;
 
   return {
     alt,
     dark,
     kp,
-    kpSource: fresh(kpNow, 90) ? 'measured' : block ? block.kind : null,
-    bz: windOk ? wind.bz : null,
-    bt: windOk ? wind.bt : null,
-    speed: windOk ? wind.speed : null,
-    density: windOk ? wind.density : null,
+    kpGuess,
+    kpSource: kpMeasured != null ? 'measured' : kpBlock != null ? block.kind : null,
+    bz,
+    bt: magOk && finite(wind.bt) ? wind.bt : null,
+    speed,
+    density: plasmaOk && finite(wind.density) ? wind.density : null,
     windAt: wind?.t ?? null,
+    magAt: finite(magT) ? magT : null,
+    plasmaAt: finite(plasmaT) ? plasmaT : null,
     ovation: ovOk ? ovation.local : null,
     ovationNorth: ovOk ? ovation.north : null,
     ovationView: ovOk ? ovation.view : null,
     cloud,
+    chanceKnown,
     chance,
-    level: levelOf(chance),
+    level: chanceKnown ? levelOf(chance) : null,
   };
 }
 
@@ -489,10 +546,11 @@ export function computeState({ now, settings, extracts }) {
   const loc = settings.location;
   const get = (k) => extracts?.[k]?.data ?? null;
   const cmes = get('cmes') || [];
+  const ips = get('ips') || [];
   const kpForecast = get('kpForecast') || [];
   const clouds = settings.useClouds ? get('clouds')?.hours || null : null;
 
-  const preArrivals = collectArrivals(cmes);
+  const preArrivals = collectArrivals(cmes, ips);
   const timeline = buildTimeline({ now, loc, kpForecast, clouds, arrivals: preArrivals });
   const nights = buildNights(timeline, loc, now);
   const { events, arrivals } = buildEvents({
@@ -500,6 +558,7 @@ export function computeState({ now, settings, extracts }) {
     flares: get('flares') || [],
     donkiFlr: get('donkiFlr') || [],
     cmes,
+    ips,
     minFlux: flareFlux(settings.flareMinClass) || 1e-5,
     loc,
     timeline,
@@ -538,7 +597,7 @@ export function computeState({ now, settings, extracts }) {
         .filter((a) => a.arrival && !a.arrivedAt && a.arrival > now - 2 * HOUR)
         .filter((a) => {
           const s = arrivalSpan(a);
-          return s.start < n.end && s.end > n.start;
+          return !!s && s.start < n.end && s.end > n.start;
         })
         .sort((a, b) => Math.abs(a.arrival - target) - Math.abs(b.arrival - target))[0] || null;
   }

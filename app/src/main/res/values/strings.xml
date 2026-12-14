@@ -15,6 +15,7 @@
     <string name="widget_sample_line">в ночь с 11 на 12 октября · шанс хороший</string>
     <string name="widget_sample_updated">обновлено в 13:20</string>
     <string name="logs_title">Журнал работы</string>
+    <string name="webview_old">Экран приложения не может открыться: встроенный компонент WebView слишком старый (Chromium %1$d, нужна версия 86 или новее). Обновите «Android System WebView» (или Chrome / Яндекс Браузер, если он используется как WebView) в магазине приложений или в настройках телефона, затем откройте приложение снова.</string>
     <string name="shortcut_logs">Журнал</string>
     <string name="shortcut_logs_long">Журнал работы</string>
 </resources>

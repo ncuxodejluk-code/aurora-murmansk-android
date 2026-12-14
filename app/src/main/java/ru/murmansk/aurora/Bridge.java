@@ -38,13 +38,13 @@ public final class Bridge {
     }
 
     @JavascriptInterface
-    public void storageSet(String key, String json) {
-        Store.set(key, json);
+    public boolean storageSet(String key, String json) {
+        return Store.set(key, json);
     }
 
     @JavascriptInterface
-    public void storageRemove(String key) {
-        Store.remove(key);
+    public boolean storageRemove(String key) {
+        return Store.remove(key);
     }
 
     @JavascriptInterface
@@ -86,7 +86,7 @@ public final class Bridge {
 
     @JavascriptInterface
     public void updateWidget(String json) {
-        Store.set("widget", json);
+        if (!Store.set("widget", json)) Logs.w(TAG, "данные виджета не сохранены");
         AuroraWidget.updateAll(app);
     }
 
@@ -123,7 +123,8 @@ public final class Bridge {
 
     @JavascriptInterface
     public void reschedule() {
-        RefreshJob.schedule(app, true);
+        // false — не пересоздавать задачу, если интервал не изменился.
+        RefreshJob.schedule(app, false);
     }
 
     @JavascriptInterface

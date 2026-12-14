@@ -13,6 +13,7 @@ import android.graphics.RectF;
 import android.os.Build;
 import android.os.Bundle;
 import android.util.DisplayMetrics;
+import android.util.LruCache;
 import android.util.SizeF;
 import android.util.TypedValue;
 import android.view.View;
@@ -38,6 +39,13 @@ public class AuroraWidget extends AppWidgetProvider {
     private static final int HAZE = 0xFF9AA6C8;
     private static final int LINE = 0xFF2E3770;
     private static final int DIM = 0xFF8A94B8;
+    // График одного и того же вида не перерисовывается при каждом обновлении виджета.
+    private static final LruCache<String, Bitmap> CHARTS = new LruCache<String, Bitmap>(4 * 1024 * 1024) {
+        @Override
+        protected int sizeOf(String key, Bitmap value) {
+            return Math.max(1, value.getByteCount());
+        }
+    };
 
     @Override
     public void onUpdate(Context ctx, AppWidgetManager mgr, int[] ids) {
@@ -57,6 +65,7 @@ public class AuroraWidget extends AppWidgetProvider {
     }
 
     private static void render(Context ctx, AppWidgetManager mgr, int[] ids) {
+        if (ids == null || ids.length == 0) return;
         Data d;
         try {
             Store.init(ctx);
@@ -148,8 +157,9 @@ public class AuroraWidget extends AppWidgetProvider {
                 float textDp = textHeightDp(m, roomy && !d.info.isEmpty(), roomy && !d.note.isEmpty());
                 float widthDp = Math.max(60, wDp - 28);
                 float chartDp = Math.max(16, Math.min(140, hDp - 20 - textDp - 8 - 14));
-                rv.setImageViewBitmap(R.id.w_chart, drawBars(d.bars, widthDp, chartDp, m));
-                rv.setImageViewBitmap(R.id.w_axis, drawAxis(d.bars, widthDp, m));
+                String barsKey = d.barsKey();
+                rv.setImageViewBitmap(R.id.w_chart, drawBars(d.bars, barsKey, widthDp, chartDp, m));
+                rv.setImageViewBitmap(R.id.w_axis, drawAxis(d.bars, barsKey, widthDp, m));
             }
             rv.setViewVisibility(R.id.w_chart, showChart ? View.VISIBLE : View.GONE);
             rv.setViewVisibility(R.id.w_axis, showChart ? View.VISIBLE : View.GONE);
@@ -180,10 +190,13 @@ public class AuroraWidget extends AppWidgetProvider {
     // ───────────── График ─────────────
 
     /** Столбики шанса по часам; тёмное время подсвечено полосой. Растягивается по высоте без искажений смысла. */
-    private static Bitmap drawBars(Bar[] bars, float widthDp, float heightDp, DisplayMetrics m) {
+    private static Bitmap drawBars(Bar[] bars, String barsKey, float widthDp, float heightDp, DisplayMetrics m) {
         float scale = Math.min(m.density, 2f);
         int w = Math.max(24, Math.round(widthDp * scale));
         int h = Math.max(8, Math.round(heightDp * scale));
+        String cacheKey = "bars|" + w + "x" + h + "|" + scale + "|" + barsKey;
+        Bitmap cached = CHARTS.get(cacheKey);
+        if (cached != null) return cached;
         Bitmap bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
         Canvas c = new Canvas(bmp);
         Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -222,13 +235,19 @@ public class AuroraWidget extends AppWidgetProvider {
             p.setColor(b.score < 0.03 ? LINE : levelColor(b.level));
             c.drawRoundRect(new RectF(x, h - bh, x + bw, h), r, r, p);
         }
+        CHARTS.put(cacheKey, bmp);
         return bmp;
     }
 
     /** Подписи часов под графиком: «сейчас» (или первый час), потом каждые 3 или 6 часов. */
-    private static Bitmap drawAxis(Bar[] bars, float widthDp, DisplayMetrics m) {
+    private static Bitmap drawAxis(Bar[] bars, String barsKey, float widthDp, DisplayMetrics m) {
         int w = Math.max(24, Math.round(widthDp * m.density));
         int h = Math.max(8, Math.round(14 * m.density));
+        // Размер текста зависит от scaledDensity (масштаб шрифта в настройках),
+        // а высота/ширина — от density, поэтому в ключе нужны обе величины.
+        String cacheKey = "axis|" + w + "x" + h + "|" + m.density + "|" + m.scaledDensity + "|" + barsKey;
+        Bitmap cached = CHARTS.get(cacheKey);
+        if (cached != null) return cached;
         Bitmap bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
         Canvas c = new Canvas(bmp);
         Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -255,6 +274,7 @@ public class AuroraWidget extends AppWidgetProvider {
             c.drawText(t, x, baseline, p);
             lastRight = x + tw;
         }
+        CHARTS.put(cacheKey, bmp);
         return bmp;
     }
 
@@ -304,6 +324,20 @@ public class AuroraWidget extends AppWidgetProvider {
         boolean hasDark() {
             for (Bar b : bars) if (b.dark >= 0.3) return true;
             return false;
+        }
+
+        /** Ключ графика: меняется только при изменении данных столбиков. */
+        String barsKey() {
+            StringBuilder sb = new StringBuilder(bars.length * 40);
+            for (Bar b : bars) {
+                // Точные значения, а не округлённые: от score/dark зависят цвет
+                // и порог «светло/темно», а близкие значения у порога могут
+                // дать разный рисунок при одинаковом округлённом ключе.
+                sb.append(b.hour).append(':').append(Float.floatToIntBits(b.score)).append(':')
+                        .append(Float.floatToIntBits(b.dark)).append(':').append(b.level).append(':')
+                        .append(b.now ? '1' : '0').append(';');
+            }
+            return sb.toString();
         }
 
         static Data empty(Context ctx) {

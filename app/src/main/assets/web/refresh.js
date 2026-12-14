@@ -1,28 +1,17 @@
 // Обновление данных — общее для экрана приложения и фоновой проверки.
 
 import { SOURCES, loadSource, groupOf } from './lib/sources.js';
-import { computeState, flareFlux, levelOf, HOUR } from './lib/model.js';
+import { computeState, levelOf, HOUR } from './lib/model.js';
 import { loadSettings } from './lib/settings.js';
 import * as F from './lib/format.js';
 import { isMuted } from './lib/mute.js';
+import { MIN, refreshPlan, usableExtracts, locKeyOf, settingsKey } from './lib/policy.js';
+import { buildNotifications } from './lib/notify.js';
 
 const B = window.AuroraBridge;
-const MIN = 60000;
-
-// Солнечный ветер и овал сияния весят несколько мегабайт, поэтому в фоне их не качаем:
-// они нужны только для блока «Обстановка сейчас», когда приложение открыто.
-const LIVE = new Set(['wind', 'ovation']);
-// Каталог NASA и облачность меняются медленно — хватит раз в час.
-const SLOW = { donkiFlr: 55, cmes: 55, clouds: 55 };
-const QUICK = 4;
 
 let running = null;
 let queued = null;
-
-export const settingsKey = (s) =>
-  [s.location.lat.toFixed(3), s.location.lon.toFixed(3), s.useClouds, s.flareMinClass].join('|');
-
-const locKeyOf = (s) => `${s.location.lat.toFixed(3)},${s.location.lon.toFixed(3)}`;
 
 /**
  * reason: 'manual' и 'settings' — загрузить всё;
@@ -49,18 +38,6 @@ export function refresh(reason = 'manual', { again = false } = {}) {
 
 export const isRunning = () => !!running;
 
-/** Данные, которые годятся для этих настроек: облачность и овал — только для того же места. */
-function usableExtracts(extracts, settings) {
-  const key = locKeyOf(settings);
-  const out = {};
-  for (const s of SOURCES) {
-    const e = extracts?.[s.key];
-    if (!e || (s.enabled && !s.enabled(settings)) || (s.perLocation && e.loc !== key)) continue;
-    out[s.key] = e;
-  }
-  return out;
-}
-
 /** Мгновенный пересчёт без сети — после смены места или названия. Недостающее догрузит обновление. */
 export async function recompute() {
   const settings = await loadSettings();
@@ -71,14 +48,6 @@ export async function recompute() {
   await chrome.storage.local.set({ state });
   updateWidget(state);
   return state;
-}
-
-function due(src, reason, ex, now) {
-  if (reason === 'manual' || reason === 'settings') return true;
-  const age = ex?.at ? (now - ex.at) / MIN : Infinity;
-  if (LIVE.has(src.key)) return reason !== 'alarm' && age > QUICK;
-  if (SLOW[src.key]) return age > SLOW[src.key];
-  return reason === 'alarm' ? age > 2 : age > QUICK;
 }
 
 async function doRefresh(reason) {
@@ -92,15 +61,7 @@ async function doRefresh(reason) {
   const prevSources = stored.sources || {};
   await chrome.storage.local.set({ busy: { since: now, reason } });
   try {
-    const locKey = locKeyOf(settings);
-    const active = SOURCES.filter((s) => !s.enabled || s.enabled(settings));
-    const todo = active.filter((s) => {
-      const ex = extracts[s.key];
-      // Данные для другого места — загрузить заново (тяжёлый овал в фоне не качаем и тогда).
-      const moved = s.perLocation && ex && ex.loc !== locKey;
-      if (moved && !(LIVE.has(s.key) && reason === 'alarm')) return true;
-      return due(s, reason, ex, now);
-    });
+    const { active, locKey, todo } = refreshPlan(settings, extracts, reason, now);
     const results = await Promise.allSettled(todo.map((s) => loadSource(s, now, settings, extracts[s.key])));
 
     const sources = {};
@@ -143,7 +104,8 @@ async function doRefresh(reason) {
     await notifyAll(state, settings, stored.seen);
     return state;
   } finally {
-    await chrome.storage.local.set({ busy: null });
+    try { await chrome.storage.local.set({ busy: null }); }
+    catch (err) { console.error('сброс busy', err); }
   }
 }
 
@@ -159,7 +121,7 @@ export function widgetSummary(state) {
   let time;
   let when;
   let whenShort = null;
-  let level = n.level;
+  let level = n.level || levelOf(0);
   let chance = null;
 
   if (!state.dataOk) {
@@ -254,80 +216,11 @@ function updateWidget(state) {
 // ───────────── Уведомления ─────────────
 
 async function notifyAll(state, settings, seenStored) {
-  const firstRun = !seenStored;
-  const seen = { flares: [], arrivals: {}, nowAt: 0, nightKey: '', ...(seenStored || {}) };
-  const now = state.computedAt;
-  const out = [];
-
-  const minFlux = flareFlux(settings.flareMinClass) || 1e-5;
-  for (const e of state.events) {
-    if (e.type !== 'flare' || e.flux < minFlux || now - e.peak > 24 * HOUR || seen.flares.includes(e.id)) continue;
-    seen.flares.push(e.id);
-    if (settings.notifyFlares) {
-      out.push({
-        id: `flare:${e.id}`,
-        title: `Вспышка ${e.cls} на Солнце`,
-        message:
-          `${F.dayTime(e.peak)} мск${e.source ? `, область ${e.source}` : ''}. ` +
-          (e.farSide
-            ? 'Вспышка у края диска: выброс, скорее всего, пройдёт мимо Земли.'
-            : 'Если выброс пойдёт к Земле, сияние ориентировочно через 1–3 суток.'),
-      });
-    }
-  }
-  seen.flares = seen.flares.slice(-60);
-
-  for (const a of state.arrivals) {
-    if (!a.arrival || a.arrivedAt || a.arrival < now - 6 * HOUR) continue;
-    const prev = seen.arrivals[a.key];
-    if (prev && Math.abs(prev - a.arrival) < 3 * HOUR) continue;
-    seen.arrivals[a.key] = a.arrival;
-    if (!settings.notifyArrivals) continue;
-    const ev = state.events.find((e) => e.prediction?.key === a.key);
-    const w = ev?.watch?.find((x) => x.best) || ev?.watch?.[0];
-    const kp = a.kpRange ? `, ожидается Kp ${a.kpRange[0]}–${a.kpRange[1]}` : '';
-    const from = a.flares.length ? ` после вспышки ${a.flares.join(', ')}` : '';
-    out.push({
-      id: `arrival:${a.key}`,
-      title: a.kind === 'hit' ? `Выброс${from} идёт к Земле` : `Выброс${from} заденет Землю краем`,
-      message:
-        `Прилёт около ${F.dayTime(roundTo(a.arrival, 15))} мск (±${a.errH} ч)${kp}.` +
-        (w ? ` Смотреть ${F.nightLabel(w.start, w.end, now)}${w.best ? `, лучше ${F.range5(w.best.start, w.best.end)}` : ''}.` : ''),
-    });
-  }
-  for (const k of Object.keys(seen.arrivals)) if (seen.arrivals[k] < now - 4 * 24 * HOUR) delete seen.arrivals[k];
-
-  if (state.now.dark > 0 && state.now.chance >= 0.5 && now - seen.nowAt > 4 * HOUR) {
-    seen.nowAt = now;
-    if (settings.notifyNow) {
-      out.push({
-        id: 'now',
-        title: 'Сияние: хорошие шансы прямо сейчас',
-        message: `Kp ${F.num(state.now.kp)}${Number.isFinite(state.now.bz) ? `, Bz ${F.signed(state.now.bz)} нТл` : ''}. Смотрите на север, подальше от городских огней.`,
-      });
-    }
-  }
-
-  const tonight = state.nights.find((n) => n.end > now && n.start - now < 6 * HOUR && n.maxScore >= 0.5);
-  if (tonight) {
-    const key = F.nightShort(tonight.start);
-    if (seen.nightKey !== key) {
-      seen.nightKey = key;
-      if (settings.notifyNight && tonight.start > now) {
-        const clouds = Number.isFinite(tonight.cloudMean) ? `, облачность около ${Math.round(tonight.cloudMean / 10) * 10}%` : '';
-        out.push({
-          id: `night:${key}`,
-          title: `Шанс увидеть сияние ${F.nightLabel(tonight.start, tonight.end, now)}: ${tonight.level.label}`,
-          message: `Лучшее время ${F.range5(tonight.best.start, tonight.best.end)}, Kp до ${F.num(tonight.kpMax)}${clouds}.`,
-        });
-      }
-    }
-  }
-
+  const { seen, out, firstRun } = buildNotifications(state, settings, seenStored);
   await chrome.storage.local.set({ seen });
   if (firstRun) return; // при первом запуске не засыпаем уведомлениями о старых событиях
   // Пауза: события отмечены как увиденные, но не показываются — после паузы не будет лавины старых.
-  if (isMuted(settings, now)) return;
+  if (isMuted(settings, state.computedAt)) return;
   for (const n of out) {
     try {
       B.showNotification(n.id, n.title, n.message);
