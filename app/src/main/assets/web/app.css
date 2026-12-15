@@ -417,11 +417,31 @@ main {
 }
 
 .chart-bar {
-  fill: url(#aurora-gradient);
+  fill: var(--level-none);
 }
 
-.chart-bar.is-guess {
-  fill: rgba(91, 227, 163, 0.35);
+.chart-bar.level-high {
+  fill: var(--level-high);
+}
+
+.chart-bar.level-good {
+  fill: var(--level-good);
+}
+
+.chart-bar.level-medium {
+  fill: var(--level-medium);
+}
+
+.chart-bar.level-low {
+  fill: var(--level-low);
+}
+
+.chart-bar.level-none {
+  fill: var(--level-none);
+}
+
+.chart-bar.level-line {
+  fill: var(--line);
 }
 
 .chart-hit {
@@ -516,12 +536,20 @@ main {
   background: var(--sun);
 }
 
-.swatch-guess {
-  background: rgba(91, 227, 163, 0.35);
+.swatch.level-low {
+  background: var(--level-low);
 }
 
-.swatch-bar {
-  background: linear-gradient(180deg, var(--violet), var(--aurora));
+.swatch.level-medium {
+  background: var(--level-medium);
+}
+
+.swatch.level-good {
+  background: var(--level-good);
+}
+
+.swatch.level-high {
+  background: var(--level-high);
 }
 
 /* ───── Сейчас ───── */

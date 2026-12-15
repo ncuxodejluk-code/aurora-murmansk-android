@@ -1,5 +1,5 @@
 import * as F from './lib/format.js';
-import { HOUR, arrivalSpan } from './lib/model.js';
+import { HOUR, arrivalSpan, levelOf } from './lib/model.js';
 import { GROUPS } from './lib/sources.js';
 import { withDefaults, saveSettings } from './lib/settings.js';
 import { isMuted, muteOptions, untilFor } from './lib/mute.js';
@@ -411,19 +411,6 @@ function renderChart(st) {
   const xAt = (ms) => ((ms - t0) / HOUR) * step;
 
   const svg = s('svg', { viewBox: `0 0 ${W} ${H}`, role: 'img', 'aria-hidden': 'true' });
-  svg.append(
-    s(
-      'defs',
-      {},
-      s(
-        'linearGradient',
-        { id: 'aurora-gradient', x1: 0, y1: top, x2: 0, y2: base, gradientUnits: 'userSpaceOnUse' },
-        s('stop', { offset: '0', 'stop-color': '#b48cff' }),
-        s('stop', { offset: '0.45', 'stop-color': '#7fd6c4' }),
-        s('stop', { offset: '1', 'stop-color': '#5be3a3' }),
-      ),
-    ),
-  );
 
   // Светлое время суток
   let i = 0;
@@ -461,9 +448,10 @@ function renderChart(st) {
   tl.forEach((p, k) => {
     if (p.score <= 0.005) return;
     const hgt = Math.max(1.5, p.score * BH);
+    const level = p.score < 0.03 ? 'line' : levelOf(p.score).key;
     svg.append(
       s('rect', {
-        class: `chart-bar${p.kpGuess ? ' is-guess' : ''}`,
+        class: `chart-bar level-${level}`,
         x: x(k) + 0.55,
         y: base - hgt,
         width: Math.max(1, step - 1.1),
@@ -545,12 +533,14 @@ function renderChart(st) {
   const legend = h(
     'ul',
     { class: 'chart-legend' },
-    h('li', {}, h('span', { class: 'swatch swatch-bar' }), 'шанс в тёмное время'),
+    h('li', {}, h('span', { class: 'swatch level-high' }), 'шанс высокий'),
+    h('li', {}, h('span', { class: 'swatch level-good' }), 'шанс хороший'),
+    h('li', {}, h('span', { class: 'swatch level-medium' }), 'шанс средний'),
+    h('li', {}, h('span', { class: 'swatch level-low' }), 'шанс низкий'),
     h('li', {}, h('span', { class: 'swatch swatch-day' }), 'светло'),
     cmeLabelUsed || (st.arrivals || []).some((a) => a.arrival && !a.arrivedAt)
       ? h('li', {}, h('span', { class: 'swatch swatch-cme' }), 'влияние выброса')
       : null,
-    tl.some((p) => p.kpGuess && p.score > 0.005) ? h('li', {}, h('span', { class: 'swatch swatch-guess' }), 'нет прогноза Kp') : null,
   );
   box.replaceChildren(svg, tip, legend);
 }
