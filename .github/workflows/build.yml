@@ -97,16 +97,28 @@ jobs:
         run: |
           set -eu
           TAG="build-${GITHUB_RUN_NUMBER}"
-          # Повторный запуск того же workflow: старый релиз с тем же тегом заменяем.
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release delete "$TAG" --yes --cleanup-tag
+
+          # Повторный запуск или прерванная загрузка: удаляем старый релиз
+          # с тем же тегом (в том числе черновик), чтобы создать заново.
+          gh api --paginate "repos/${GITHUB_REPOSITORY}/releases?per_page=100" \
+            --jq ".[] | select(.tag_name == \"$TAG\") | .id" |
+          while read -r id; do
+            gh api -X DELETE "repos/${GITHUB_REPOSITORY}/releases/$id"
+          done
+          if gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/$TAG" >/dev/null 2>&1; then
+            gh api -X DELETE "repos/${GITHUB_REPOSITORY}/git/refs/tags/$TAG"
           fi
+
+          # Включена защита релизов от изменений (immutable releases):
+          # файлы нельзя добавить в уже опубликованный релиз. Поэтому
+          # создаём черновик, загружаем в него файлы и только потом публикуем.
           gh release create "$TAG" \
             --target "$GITHUB_SHA" \
             --title "Сборка ${{ github.run_number }}" \
             --notes "Android: скачайте aurora-murmansk.apk на телефон и откройте его, чтобы установить или обновить приложение. Браузер: aurora-murmansk-extension.zip — расширение для Яндекс Браузера и Chrome, как установить — в README." \
-            --latest
+            --draft
           gh release upload "$TAG" aurora-murmansk.apk aurora-murmansk-extension.zip --clobber
+          gh release edit "$TAG" --draft=false --latest
 
       # Сборки 1–3 подписаны старым ключом и поверх новых не ставятся — убрать их из Releases.
       - name: Убрать сборки со старым ключом
